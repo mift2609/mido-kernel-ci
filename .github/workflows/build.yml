@@ -62,6 +62,18 @@ jobs:
             drivers/net/wireless/ath/wcn36xx/smd.c
           echo "tambalan wcn36xx terpasang dan terverifikasi"
 
+      # Panel unit uji = R63350 EBBG FHD (dibaca dari cmdline aboot, boot TWRP:
+      # mdss_mdp.panel=1:dsi:0:qcom,mdss_dsi_r63350_ebbg_fhd_video:1:none:cfg:single_dsi).
+      # Driver upstream sudah ada (panel-xiaomi-ebbg-r63350.c, compatible
+      # "xiaomi,ebbg-r63350"), tapi mido.dts masih pakai placeholder "xiaomi,mido-panel"
+      # yang tak cocok driver mana pun -> panel tak di-probe, layar tetap gelap.
+      - name: Patch panel mido (R63350 EBBG FHD)
+        run: |
+          set -e
+          cd "$KDIR"
+          python3 "$GITHUB_WORKSPACE/patches/mido-panel.py"
+          grep -n "xiaomi,ebbg-r63350" arch/arm64/boot/dts/qcom/msm8953-xiaomi-mido.dts
+
       - name: Fetch pmOS msm8953 config
         run: |
           set -e
@@ -119,7 +131,7 @@ jobs:
           cd "$KDIR"
           export PATH="/usr/lib/ccache:$PATH"
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          grep -E "^CONFIG_(WCN36XX|MAC80211|USB_CONFIGFS_RNDIS|NF_TABLES|OVERLAY_FS|SQUASHFS|RAMOOPS)=" .config || true
+          grep -E "^CONFIG_(WCN36XX|MAC80211|USB_CONFIGFS_RNDIS|NF_TABLES|OVERLAY_FS|SQUASHFS|RAMOOPS|DRM_MSM|DRM_PANEL_XIAOMI_EBBG_R63350|FRAMEBUFFER_CONSOLE|BACKLIGHT_QCOM_WLED)=" .config || true
 
       - name: Build kernel + dtbs + modules
         run: |
