@@ -1,0 +1,9 @@
+out/
+modroot/
+src/
+*.img
+*.tar.gz
+*.cpio.gz
+backup/
+out-artifact/
+initrd/
