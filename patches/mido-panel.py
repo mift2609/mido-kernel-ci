@@ -33,7 +33,11 @@ else:
     print(f"panel: {PANEL_OLD} -> {PANEL_NEW}")
 
 # --- touch ---
-for label in ("ft5406_ts", "gt917d_ts"):
+# HANYA &ft5406_ts (focaltech @0x38) untuk unit uji ini. Node goodix @0x5d WAJIB tetap
+# disabled: driver goodix merebut GPIO 65 (pin IRQ bersama) lebih dulu sehingga
+# edt-ft5x06 gagal probe ("pin GPIO_65 already requested by 2-005d"). i2cdetect i2c-2
+# hanya menjawab di 0x38.
+for label in ("ft5406_ts",):
     pat = re.compile(r'(&' + label + r'\s*\{\s*\n\s*status = )"disabled"(;)')
     if re.search(r'&' + label + r'\s*\{[^}]*status = "okay"', t):
         print(f"touch {label}: sudah okay")
@@ -44,6 +48,6 @@ for label in ("ft5406_ts", "gt917d_ts"):
 DTS.write_text(t)
 after = DTS.read_text()
 assert 'compatible = "xiaomi,ebbg-r63350";' in after
-for label in ("ft5406_ts", "gt917d_ts"):
-    assert re.search(r'&' + label + r'\s*\{[^}]*status = "okay"', after), label
+assert re.search(r'&ft5406_ts\s*\{[^}]*status = "okay"', after), "ft5406_ts belum okay"
+assert re.search(r'&gt917d_ts\s*\{[^}]*status = "disabled"', after), "gt917d_ts harus tetap disabled"
 print("terverifikasi di", DTS)
