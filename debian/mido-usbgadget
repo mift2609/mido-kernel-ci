@@ -1,0 +1,48 @@
+#!/bin/busybox sh
+# Buat USB gadget (RNDIS) supaya ada netdev usb0 SESUDAH switch_root ke Fedora.
+# Tanpa ini Fedora boot tanpa jalur masuk sama sekali (tak ada adb/RNDIS/layar).
+BB=/bin/busybox
+G=/sys/kernel/config/usb_gadget/mido
+
+$BB mount -t configfs none /sys/kernel/config 2>/dev/null
+if $BB mkdir -p "$G" 2>/dev/null; then
+    cd "$G"
+    echo 0x1d6b > idVendor; echo 0x2742 > idProduct
+    echo 0x0100 > bcdDevice; echo 0x0200 > bcdUSB
+    $BB mkdir -p strings/0x409
+    echo "mido0001"     > strings/0x409/serialnumber
+    echo "Xiaomi"       > strings/0x409/manufacturer
+    echo "Redmi Note 4" > strings/0x409/product
+    $BB mkdir -p configs/c.1/strings/0x409
+    echo "RNDIS" > configs/c.1/strings/0x409/configuration
+    echo 500 > configs/c.1/MaxPower
+    $BB mkdir -p functions/rndis.usb0
+    echo "12:00:00:00:00:01" > functions/rndis.usb0/dev_addr
+    echo "12:00:00:00:00:02" > functions/rndis.usb0/host_addr
+    $BB ln -sf functions/rndis.usb0 configs/c.1/
+    i=0
+    while [ $i -lt 100 ]; do
+        UDC=$($BB ls /sys/class/udc 2>/dev/null | head -n1)
+        [ -n "$UDC" ] && break
+        i=$((i+1)); $BB sleep 0.2
+    done
+    [ -n "$UDC" ] && echo "$UDC" > UDC
+    cd /
+fi
+
+NETIF=""
+i=0
+while [ $i -lt 100 ]; do
+    for c in usb0 rndis0 usb1; do
+        [ -e "/sys/class/net/$c" ] && NETIF=$c && break
+    done
+    [ -n "$NETIF" ] && break
+    i=$((i+1)); $BB sleep 0.2
+done
+if [ -n "$NETIF" ]; then
+    $BB ip link set "$NETIF" up
+    $BB ip addr add 192.168.42.1/24 dev "$NETIF" 2>/dev/null
+    echo "mido: gadget $NETIF 192.168.42.1/24 siap sebelum switch_root" > /dev/kmsg
+else
+    echo "mido: gadget RNDIS gagal muncul" > /dev/kmsg
+fi

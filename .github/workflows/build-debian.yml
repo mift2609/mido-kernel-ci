@@ -1,0 +1,567 @@
+name: Build mido Debian 13 Desktop (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: 'Run ID of Build mido kernel (or "latest" to use newest completed run)'
+        default: '47935382622'
+        required: true
+      rootfs_size_mb:
+        description: 'Initial ext4 image size in MiB (auto-expands to full 24GB p49 on first boot)'
+        default: '3072'
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build-debian:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host image tools (ARM64 native)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            debootstrap e2fsprogs android-sdk-libsparse-utils \
+            cpio xz-utils zstd jq curl ca-certificates git
+
+      - name: Debootstrap Debian 13 (trixie) arm64 + Lightweight Wayland Desktop
+        run: |
+          set -euo pipefail
+          ROOTFS="$RUNNER_TEMP/rootfs"
+          sudo mkdir -p "$ROOTFS"
+
+          echo "=== [1/4] Debootstrap trixie arm64 ==="
+          sudo debootstrap --arch=arm64 --variant=minbase \
+            --components=main,contrib,non-free,non-free-firmware \
+            trixie "$ROOTFS" http://deb.debian.org/debian
+
+          sudo mount --bind /dev "$ROOTFS/dev"
+          sudo mount --bind /dev/pts "$ROOTFS/dev/pts"
+          sudo mount -t proc proc "$ROOTFS/proc"
+          sudo mount -t sysfs sys "$ROOTFS/sys"
+          sudo cp -L /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+
+          # Cegah daemon start di dalam chroot saat apt install
+          sudo tee "$ROOTFS/usr/sbin/policy-rc.d" >/dev/null << 'EOF'
+          #!/bin/sh
+          exit 101
+          EOF
+          sudo chmod 755 "$ROOTFS/usr/sbin/policy-rc.d"
+
+          echo "=== [2/4] Apt install paket desktop ringan (labwc + waybar + fuzzel + foot + thunar) ==="
+          sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            systemd systemd-sysv dbus udev kmod iproute2 iputils-ping \
+            procps psmisc sudo locales tzdata ca-certificates curl \
+            nano htop e2fsprogs dosfstools zstd xz-utils unzip file \
+            network-manager openssh-server wpasupplicant iw wireless-regdb \
+            rfkill systemd-zram-generator firmware-qcom-soc firmware-qcom-media \
+            libegl-mesa0 libgl1-mesa-dri libgles2 mesa-vulkan-drivers mesa-utils libdrm2 \
+            greetd libpam-systemd polkitd \
+            labwc waybar fuzzel foot thunar mousepad ristretto xfce4-taskmanager \
+            swaybg wlr-randr wtype grim wl-clipboard xwayland \
+            fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji \
+            papirus-icon-theme adwaita-icon-theme
+
+          echo "=== [3/4] Build wvkbd-deskintl v0.21 + patch tombol Hide (▼) ==="
+          sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc make pkgconf libc6-dev libwayland-dev libxkbcommon-dev \
+            libcairo2-dev libpango1.0-dev wayland-protocols scdoc
+
+          sudo mkdir -p "$ROOTFS/tmp/wvkbd"
+          curl -fL --retry 3 -o /tmp/wvkbd.tar.gz https://github.com/jjsullivan5196/wvkbd/archive/refs/tags/v0.21.tar.gz
+          sudo tar -xzf /tmp/wvkbd.tar.gz -C "$ROOTFS/tmp/wvkbd" --strip-components=1
+          sudo cp "$GITHUB_WORKSPACE/debian/wvkbd-patch/keyboard.c" "$ROOTFS/tmp/wvkbd/"
+          sudo cp "$GITHUB_WORKSPACE/debian/wvkbd-patch/keyboard.h" "$ROOTFS/tmp/wvkbd/"
+          sudo cp "$GITHUB_WORKSPACE/debian/wvkbd-patch/layout.deskintl.h" "$ROOTFS/tmp/wvkbd/"
+          sudo chroot "$ROOTFS" sh -ec 'cd /tmp/wvkbd && make LAYOUT=deskintl -j$(nproc) && install -m755 wvkbd-deskintl /usr/local/bin/wvkbd-deskintl'
+          sudo rm -rf "$ROOTFS/tmp/wvkbd"
+
+          echo "=== [4/4] Bersihkan paket compiler (-dev) agar rootfs ramping ==="
+          sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove \
+            gcc make pkgconf libc6-dev libwayland-dev libxkbcommon-dev \
+            libcairo2-dev libpango1.0-dev wayland-protocols scdoc
+          sudo chroot "$ROOTFS" apt-get clean
+          sudo rm -rf "$ROOTFS/var/lib/apt/lists/"*
+
+      - name: Configure mido hardware, firmware, desktop UI & low-RAM tuning
+        run: |
+          set -euo pipefail
+          ROOTFS="$RUNNER_TEMP/rootfs"
+
+          echo "=== Pasang firmware Adreno 506 zap shader & WCNSS config ==="
+          sudo mkdir -p "$ROOTFS/usr/lib/firmware/qcom/msm8953/xiaomi/mido" \
+                        "$ROOTFS/usr/lib/firmware/wlan/prima"
+          VRAW="https://raw.githubusercontent.com/HighwayStar/proprietary_vendor_xiaomi_mido/lineage-15.1/mido/proprietary/vendor/firmware"
+          for f in a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02; do
+            curl -fL --retry 4 -o "/tmp/$f" "$VRAW/$f"
+            sudo install -m644 "/tmp/$f" "$ROOTFS/usr/lib/firmware/qcom/msm8953/xiaomi/mido/$f"
+          done
+          for f in a530_pfp.fw a530_pm4.fw; do
+            if [ ! -f "$ROOTFS/usr/lib/firmware/qcom/$f" ] && [ ! -f "$ROOTFS/usr/lib/firmware/qcom/$f.xz" ]; then
+              curl -fL --retry 4 -o "/tmp/$f" "$VRAW/$f"
+              sudo install -m644 "/tmp/$f" "$ROOTFS/usr/lib/firmware/qcom/$f"
+            fi
+          done
+          sudo install -m644 "$GITHUB_WORKSPACE/debian/WCNSS_cfg.dat" \
+            "$ROOTFS/usr/lib/firmware/wlan/prima/WCNSS_cfg.dat"
+
+          echo "=== Konfigurasi hostname, fstab, user qiiin, SSH, & timezone ==="
+          echo "mido-debian" | sudo tee "$ROOTFS/etc/hostname" >/dev/null
+          sudo tee "$ROOTFS/etc/hosts" >/dev/null << 'EOF'
+          127.0.0.1   localhost mido-debian
+          EOF
+          sudo tee "$ROOTFS/etc/fstab" >/dev/null << 'EOF'
+          /dev/mmcblk0p49  /  ext4  defaults,noatime,errors=remount-ro  0  1
+          EOF
+
+          sudo chroot "$ROOTFS" sh -ec '
+            ln -sfn /usr/share/zoneinfo/Asia/Jakarta /etc/localtime
+            echo "Asia/Jakarta" > /etc/timezone
+            sed -i "s/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/" /etc/locale.gen || echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen
+            locale-gen
+            echo "LANG=en_US.UTF-8" > /etc/default/locale
+
+            id -u qiiin >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo,video,render,input,netdev,plugdev,audio qiiin
+            echo "root:mido" | chpasswd
+            echo "qiiin:mido" | chpasswd
+            echo "qiiin ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/90-qiiin
+            chmod 440 /etc/sudoers.d/90-qiiin
+          '
+
+          sudo mkdir -p "$ROOTFS/root/.ssh" "$ROOTFS/home/qiiin/.ssh" "$ROOTFS/etc/ssh/sshd_config.d"
+          PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILecrfth6EDyJo9MlNpEv20tLqbZLZXNhpqNNddimaSP mido-fedora"
+          echo "$PUBKEY" | sudo tee "$ROOTFS/root/.ssh/authorized_keys" "$ROOTFS/home/qiiin/.ssh/authorized_keys" >/dev/null
+          sudo chmod 700 "$ROOTFS/root/.ssh" "$ROOTFS/home/qiiin/.ssh"
+          sudo chmod 600 "$ROOTFS/root/.ssh/authorized_keys" "$ROOTFS/home/qiiin/.ssh/authorized_keys"
+          sudo chroot "$ROOTFS" chown -R qiiin:qiiin /home/qiiin/.ssh
+          sudo tee "$ROOTFS/etc/ssh/sshd_config.d/99-mido.conf" >/dev/null << 'EOF'
+          PermitRootLogin yes
+          PasswordAuthentication yes
+          EOF
+
+          echo "=== Profil NetworkManager usb0 statis 192.168.42.1/24 (agar tidak ditimpa DHCP) ==="
+          sudo mkdir -p "$ROOTFS/etc/NetworkManager/system-connections" "$ROOTFS/etc/NetworkManager/conf.d"
+          sudo tee "$ROOTFS/etc/NetworkManager/system-connections/usb0-static.nmconnection" >/dev/null << 'EOF'
+          [connection]
+          id=usb0-static
+          uuid=7c4b8e20-6d12-4a8e-9b1c-192168042001
+          type=ethernet
+          interface-name=usb0
+          autoconnect=true
+          autoconnect-priority=100
+
+          [ipv4]
+          method=manual
+          address1=192.168.42.1/24
+          never-default=true
+
+          [ipv6]
+          method=ignore
+          EOF
+          sudo chmod 600 "$ROOTFS/etc/NetworkManager/system-connections/usb0-static.nmconnection"
+
+          sudo tee "$ROOTFS/etc/NetworkManager/conf.d/99-wifi-powersave-off.conf" >/dev/null << 'EOF'
+          [connection]
+          wifi.powersave = 2
+          EOF
+
+          echo "=== Modul kernel wajib, ZRAM LZ4, MGLRU, & auto-resize2fs first-boot ==="
+          sudo mkdir -p "$ROOTFS/etc/modules-load.d" "$ROOTFS/etc/sysctl.d" "$ROOTFS/etc/systemd/journald.conf.d"
+          sudo tee "$ROOTFS/etc/modules-load.d/mido.conf" >/dev/null << 'EOF'
+          panel_xiaomi_ebbg_r63350
+          msm
+          edt_ft5x06
+          wcn36xx
+          zram
+          EOF
+
+          sudo tee "$ROOTFS/etc/systemd/zram-generator.conf" >/dev/null << 'EOF'
+          [zram0]
+          zram-size = min(ram, 4096)
+          compression-algorithm = lz4 lzo-rle
+          swap-priority = 100
+          EOF
+
+          sudo tee "$ROOTFS/etc/sysctl.d/99-mido.conf" >/dev/null << 'EOF'
+          vm.swappiness = 100
+          vm.page-cluster = 0
+          vm.watermark_boost_factor = 0
+          vm.dirty_ratio = 10
+          vm.dirty_background_ratio = 5
+          net.ipv6.conf.all.disable_ipv6 = 1
+          net.ipv6.conf.default.disable_ipv6 = 1
+          EOF
+
+          sudo tee "$ROOTFS/etc/systemd/journald.conf.d/99-lite.conf" >/dev/null << 'EOF'
+          [Journal]
+          Storage=volatile
+          RuntimeMaxUse=32M
+          EOF
+
+          sudo tee "$ROOTFS/usr/local/bin/mido-firstboot-tuning.sh" >/dev/null << 'EOF'
+          #!/bin/sh
+          # Perbesar partisi rootfs p49 online ke kapasitas penuh (~24 GB) saat boot pertama
+          if [ ! -f /var/lib/mido-resized ]; then
+              resize2fs /dev/mmcblk0p49 && touch /var/lib/mido-resized || true
+          fi
+          # Kunci frekuensi minimum GPU (400 MHz) & CPU (1.2 GHz) agar geser jendela bebas jeda
+          for g in /sys/class/devfreq/*gpu*/min_freq; do
+              [ -w "$g" ] && echo 400000000 > "$g" 2>/dev/null || true
+          done
+          for c in /sys/devices/system/cpu/cpu*/cpufreq/scaling_min_freq; do
+              [ -w "$c" ] && echo 1209600 > "$c" 2>/dev/null || true
+          done
+          # MGLRU working-set TTL 1000 ms
+          if [ -w /sys/kernel/mm/lru_gen/min_ttl_ms ]; then
+              echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+          fi
+          EOF
+          sudo chmod 755 "$ROOTFS/usr/local/bin/mido-firstboot-tuning.sh"
+
+          sudo tee "$ROOTFS/etc/systemd/system/mido-tuning.service" >/dev/null << 'EOF'
+          [Unit]
+          Description=Mido rootfs online grow & GPU/CPU/MGLRU tuning
+          After=local-fs.target systemd-modules-load.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/mido-firstboot-tuning.sh
+          RemainAfterExit=yes
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          echo "=== Konfigurasi sesi desktop Wayland (greetd -> labwc + waybar + fuzzel + foot + wvkbd) ==="
+          sudo tee "$ROOTFS/usr/local/bin/kbd-toggle" >/dev/null << 'EOF'
+          #!/bin/sh
+          pid=$(pgrep -x wvkbd-deskintl | head -1)
+          if [ -n "$pid" ]; then
+              kill -34 "$pid" 2>/dev/null || exit 0
+          else
+              setsid -f /usr/local/bin/wvkbd-deskintl -H 260 -L 230 --auto --fn "Sans 12" </dev/null >/tmp/wvkbd.log 2>&1
+          fi
+          EOF
+          sudo chmod 755 "$ROOTFS/usr/local/bin/kbd-toggle"
+
+          sudo tee "$ROOTFS/usr/local/bin/start-mido-desktop" >/dev/null << 'EOF'
+          #!/bin/sh
+          # Tunggu DRM master (/dev/dri/card0) siap dari modul msm + panel
+          for i in $(seq 1 40); do
+              [ -e /dev/dri/card0 ] && break
+              sleep 0.5
+          done
+          export XDG_SESSION_TYPE=wayland
+          export XDG_CURRENT_DESKTOP=wlroots
+          export MOZ_ENABLE_WAYLAND=1
+          export GDK_BACKEND=wayland,x11
+          exec dbus-run-session -- labwc
+          EOF
+          sudo chmod 755 "$ROOTFS/usr/local/bin/start-mido-desktop"
+
+          sudo mkdir -p "$ROOTFS/etc/greetd"
+          sudo tee "$ROOTFS/etc/greetd/config.toml" >/dev/null << 'EOF'
+          [terminal]
+          vt = 1
+
+          [default_session]
+          command = "/usr/local/bin/start-mido-desktop"
+          user = "qiiin"
+
+          [initial_session]
+          command = "/usr/local/bin/start-mido-desktop"
+          user = "qiiin"
+          EOF
+
+          sudo mkdir -p "$ROOTFS/home/qiiin/.config/labwc" \
+                        "$ROOTFS/home/qiiin/.config/waybar" \
+                        "$ROOTFS/home/qiiin/.config/fuzzel" \
+                        "$ROOTFS/home/qiiin/.config/foot"
+
+          sudo tee "$ROOTFS/home/qiiin/.config/labwc/autostart" >/dev/null << 'EOF'
+          wlr-randr --output DSI-1 --transform 90 --scale 2 &
+          swaybg -c '#1a1e26' &
+          waybar &
+          /usr/local/bin/wvkbd-deskintl -H 260 -L 230 --auto --fn "Sans 12" &
+          EOF
+          sudo chmod 755 "$ROOTFS/home/qiiin/.config/labwc/autostart"
+
+          sudo tee "$ROOTFS/home/qiiin/.config/labwc/rc.xml" >/dev/null << 'EOF'
+          <?xml version="1.0"?>
+          <labwc_config>
+            <core><decoration>server</decoration></core>
+            <theme>
+              <titlebar><layout>icon:close,max,iconify</layout></titlebar>
+              <font place="ActiveWindow"><name>Sans</name><size>12</size></font>
+            </theme>
+            <keyboard><default /></keyboard>
+          </labwc_config>
+          EOF
+
+          sudo tee "$ROOTFS/home/qiiin/.config/foot/foot.ini" >/dev/null << 'EOF'
+          font=Monospace:size=11
+          pad=6x6
+          [colors]
+          background=111318
+          foreground=e5e9f0
+          EOF
+
+          sudo tee "$ROOTFS/home/qiiin/.config/fuzzel/fuzzel.ini" >/dev/null << 'EOF'
+          [main]
+          font=Sans:size=13
+          icon-theme=Papirus-Dark
+          lines=7
+          width=38
+          horizontal-pad=20
+          vertical-pad=12
+          inner-pad=8
+          terminal=foot -e
+
+          [colors]
+          background=181a20f2
+          text=eceff4ff
+          selection=3b4252ff
+          selection-text=88c0d0ff
+          border=88c0d0ff
+          EOF
+
+          sudo tee "$ROOTFS/home/qiiin/.config/waybar/config" >/dev/null << 'EOF'
+          {
+            "layer": "top",
+            "position": "top",
+            "height": 38,
+            "spacing": 6,
+            "modules-left": ["custom/menu", "custom/term", "custom/files", "custom/taskmgr", "wlr/taskbar"],
+            "modules-center": ["clock"],
+            "modules-right": ["network", "battery", "custom/kbd", "custom/close"],
+            "custom/menu": {
+              "format": "☰ Menu",
+              "on-click": "pkill -x fuzzel || fuzzel",
+              "tooltip": false
+            },
+            "custom/term": {
+              "format": "▣ Term",
+              "on-click": "foot",
+              "tooltip": false
+            },
+            "custom/files": {
+              "format": "📁 File",
+              "on-click": "thunar",
+              "tooltip": false
+            },
+            "custom/taskmgr": {
+              "format": "📊 RAM",
+              "on-click": "xfce4-taskmanager",
+              "tooltip": false
+            },
+            "wlr/taskbar": {
+              "format": "{icon}",
+              "icon-size": 20,
+              "on-click": "minimize-raise"
+            },
+            "clock": {
+              "format": "{:%H:%M  %d/%m}",
+              "tooltip": false
+            },
+            "network": {
+              "format-wifi": "WiFi {signalStrength}%",
+              "format-ethernet": "USB",
+              "format-disconnected": "Offline",
+              "on-click": "foot -e nmtui"
+            },
+            "battery": {
+              "format": "{capacity}%"
+            },
+            "custom/kbd": {
+              "format": "⌨ Kbd",
+              "on-click": "/usr/local/bin/kbd-toggle",
+              "tooltip": false
+            },
+            "custom/close": {
+              "format": "✕",
+              "on-click": "wtype -M alt -k F4",
+              "tooltip": false
+            }
+          }
+          EOF
+
+          sudo tee "$ROOTFS/home/qiiin/.config/waybar/style.css" >/dev/null << 'EOF'
+          * {
+            font-family: Sans, monospace;
+            font-size: 13px;
+            font-weight: 600;
+            border: none;
+            border-radius: 8px;
+            min-height: 0;
+          }
+          window#waybar {
+            background: rgba(18, 20, 26, 0.92);
+            color: #eceff4;
+            border-radius: 0;
+          }
+          #custom-menu, #custom-term, #custom-files, #custom-taskmgr, #custom-kbd, #network, #battery, #clock {
+            padding: 4px 10px;
+            margin: 3px 2px;
+            background: rgba(59, 66, 82, 0.85);
+            color: #eceff4;
+          }
+          #custom-menu { background: #5e81ac; color: #ffffff; }
+          #custom-kbd { background: #4c566a; }
+          #custom-close {
+            padding: 4px 12px;
+            margin: 3px 4px 3px 2px;
+            background: #bf616a;
+            color: #ffffff;
+          }
+          #taskbar button { padding: 2px 8px; margin: 3px 2px; background: rgba(46, 52, 64, 0.7); }
+          #taskbar button.active { background: #81a1c1; }
+          EOF
+
+          sudo chroot "$ROOTFS" sh -ec '
+            chown -R qiiin:qiiin /home/qiiin/.config
+            systemctl enable NetworkManager.service ssh.service greetd.service mido-tuning.service
+            systemctl set-default graphical.target
+          '
+
+      - name: Fetch compiled mido kernel + modules & build ext4 + boot.img
+        run: |
+          set -euo pipefail
+          ROOTFS="$RUNNER_TEMP/rootfs"
+          KDIR="$RUNNER_TEMP/kernel-art"
+          OUT="$GITHUB_WORKSPACE/out-debian"
+          mkdir -p "$KDIR" "$OUT"
+
+          RUN_ID="${{ inputs.kernel_run_id }}"
+          if [ "$RUN_ID" = "latest" ] || [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list --workflow=build.yml --status=success -L 1 --json databaseId --jq '.[0].databaseId')
+          else
+            ST=$(gh run view "$RUN_ID" --json status --jq .status)
+            if [ "$ST" != "completed" ]; then
+              echo "Menunggu kernel run $RUN_ID selesai..."
+              gh run watch "$RUN_ID" --exit-status --interval 15
+            fi
+          fi
+
+          echo "Mengunduh artefak kernel dari run $RUN_ID..."
+          gh run download "$RUN_ID" -n mido-kernel -D "$KDIR"
+          ls -lh "$KDIR"
+
+          MOD_TAR=$(ls "$KDIR"/modules-*.tar.gz | head -1)
+          echo "Memasang modul kernel $(basename "$MOD_TAR") ke /usr/lib/modules..."
+          sudo tar --strip-components=1 -xzf "$MOD_TAR" -C "$ROOTFS/usr" lib/modules
+          KREL=$(ls "$ROOTFS/usr/lib/modules" | tail -1)
+          sudo chroot "$ROOTFS" depmod -a "$KREL"
+
+          # Bersihkan mount chroot & policy-rc.d sebelum mkfs.ext4
+          sudo rm -f "$ROOTFS/usr/sbin/policy-rc.d"
+          sudo umount -lf "$ROOTFS/dev/pts" "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" || true
+          sudo du -sh "$ROOTFS"
+
+          echo "=== Merakit initramfs Debian (USB RNDIS + auto-harvest firmware p1/p26) ==="
+          BB_URL=$(curl -s https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64/ \
+                   | grep -oE 'busybox-static-[0-9.r-]+\.apk' | tail -1)
+          curl -fL -o /tmp/bb.apk "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64/${BB_URL}"
+          mkdir -p /tmp/bbx && tar -xzf /tmp/bb.apk -C /tmp/bbx 2>/dev/null || true
+
+          IRD="$RUNNER_TEMP/initrd"
+          mkdir -p "$IRD"/{bin,sbin,proc,sys,dev,dev/pts,tmp,run,newroot}
+          cp /tmp/bbx/bin/busybox.static "$IRD/bin/busybox"
+          chmod +x "$IRD/bin/busybox"
+          for a in sh ls cat cp mount umount mkdir mknod sleep echo rm ln sync switch_root \
+                   ip ifconfig grep head tail cut uname seq test; do
+            ln -sf busybox "$IRD/bin/$a"
+          done
+          ln -sf ../bin/busybox "$IRD/sbin/ip"
+          cp "$GITHUB_WORKSPACE/debian/mido-usbgadget" "$IRD/bin/mido-usbgadget"
+          chmod +x "$IRD/bin/mido-usbgadget"
+
+          cat > "$IRD/init" << 'EOF'
+          #!/bin/busybox sh
+          export PATH=/bin:/sbin
+          BB=/bin/busybox
+          PART=/dev/mmcblk0p49
+
+          $BB mount -t proc proc /proc
+          $BB mount -t sysfs sysfs /sys
+          $BB mount -t devtmpfs devtmpfs /dev
+          $BB mount -t tmpfs tmpfs /tmp
+          $BB mount -t tmpfs tmpfs /run
+          $BB mkdir -p /dev/pts && $BB mount -t devpts devpts /dev/pts
+
+          i=0
+          while [ ! -b "$PART" ] && [ "$i" -lt 60 ]; do
+              i=$((i+1)); $BB sleep 0.5
+          done
+
+          if $BB mount -t ext4 -o rw,noatime "$PART" /newroot && [ -x /newroot/sbin/init ]; then
+              # Panen otomatis firmware WiFi/DSP/Venus dari partisi modem (p1) & persist (p26) HP saat boot pertama
+              if [ ! -f /newroot/usr/lib/firmware/wcnss.mdt ] && [ -b /dev/mmcblk0p1 ]; then
+                  $BB mkdir -p /tmp/p1 /tmp/p26 /newroot/usr/lib/firmware/wlan/prima
+                  if $BB mount -t vfat -o ro /dev/mmcblk0p1 /tmp/p1 2>/dev/null; then
+                      $BB cp -f /tmp/p1/image/wcnss.* /newroot/usr/lib/firmware/ 2>/dev/null || true
+                      $BB cp -f /tmp/p1/image/adsp.* /newroot/usr/lib/firmware/ 2>/dev/null || true
+                      $BB cp -f /tmp/p1/image/venus.* /newroot/usr/lib/firmware/ 2>/dev/null || true
+                      $BB cp -f /tmp/p1/image/mba.mbn /newroot/usr/lib/firmware/ 2>/dev/null || true
+                      $BB umount /tmp/p1 2>/dev/null || true
+                  fi
+                  if [ -b /dev/mmcblk0p26 ] && $BB mount -t ext4 -o ro /dev/mmcblk0p26 /tmp/p26 2>/dev/null; then
+                      $BB cp -f /tmp/p26/WCNSS_qcom_wlan_nv.bin /newroot/usr/lib/firmware/wlan/prima/ 2>/dev/null || true
+                      $BB cp -f /tmp/p26/WCNSS_wlan_dictionary.dat /newroot/usr/lib/firmware/wlan/prima/ 2>/dev/null || true
+                      $BB umount /tmp/p26 2>/dev/null || true
+                  fi
+                  $BB sync
+              fi
+
+              /bin/mido-usbgadget
+              $BB mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/run /newroot/tmp
+              $BB mount --move /dev /newroot/dev
+              $BB mount --move /proc /newroot/proc
+              $BB mount --move /sys /newroot/sys
+              exec $BB switch_root /newroot /sbin/init
+          fi
+          /bin/mido-usbgadget
+          exec $BB sh
+          EOF
+          chmod +x "$IRD/init"
+
+          ( cd "$IRD" && find . | cpio -o -H newc --quiet | gzip -9 ) > "$OUT/initramfs-debian.cpio.gz"
+
+          python3 "$GITHUB_WORKSPACE/tools/mkbootimg.py" \
+            --kernel "$KDIR/Image.gz-dtb" \
+            --ramdisk "$OUT/initramfs-debian.cpio.gz" \
+            --cmdline "console=tty0 loglevel=4 quiet root=/dev/mmcblk0p49 rootfstype=ext4 rootwait rw ramoops.mem_address=0x9ff00000 ramoops.mem_size=0x200000 ramoops.record_size=0x40000" \
+            --base 0x80000000 --kernel_offset 0x00008000 --ramdisk_offset 0x01000000 \
+            --tags_offset 0x00000100 --pagesize 2048 --header_version 0 \
+            --output "$OUT/boot-debian-mido.img"
+
+          echo "=== Membuat rootfs-debian-mido.ext4 (${{ inputs.rootfs_size_mb }} MiB) ==="
+          RAW_IMG="$RUNNER_TEMP/rootfs-debian-mido.ext4"
+          sudo mkfs.ext4 -F -L DebianMido -O ^metadata_csum_seed,^orphan_file \
+            -d "$ROOTFS" "$RAW_IMG" "${{ inputs.rootfs_size_mb }}M"
+          sudo e2fsck -fn "$RAW_IMG"
+          sudo chmod 644 "$RAW_IMG"
+
+          md5sum "$RAW_IMG" "$OUT/boot-debian-mido.img" | sed 's|/.*/||' > "$OUT/MD5SUMS.txt"
+          sha256sum "$RAW_IMG" "$OUT/boot-debian-mido.img" | sed 's|/.*/||' > "$OUT/SHA256SUMS.txt"
+          gzip -1 -c "$RAW_IMG" > "$OUT/rootfs-debian-mido.ext4.gz"
+          sha256sum "$OUT/rootfs-debian-mido.ext4.gz" | sed 's|/.*/||' >> "$OUT/SHA256SUMS.txt"
+          rm -f "$RAW_IMG"
+          ls -lh "$OUT"
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Upload Debian Desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mido-debian-desktop
+          path: out-debian/*
+          retention-days: 14
+          compression-level: 0
