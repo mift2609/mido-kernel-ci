@@ -300,12 +300,30 @@ jobs:
           <?xml version="1.0"?>
           <labwc_config>
             <core><decoration>server</decoration></core>
+            <touch deviceName="" mapToOutput="DSI-1" mouseEmulation="no"/>
             <theme>
               <titlebar><layout>icon:close,max,iconify</layout></titlebar>
-              <font place="ActiveWindow"><name>Sans</name><size>12</size></font>
+              <font place="ActiveWindow"><name>Sans</name><size>13</size></font>
+              <font place="MenuItem"><name>Sans</name><size>13</size></font>
             </theme>
             <keyboard><default /></keyboard>
           </labwc_config>
+          EOF
+
+          sudo tee "$ROOTFS/home/qiiin/.config/labwc/menu.xml" >/dev/null << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <openbox_menu>
+            <menu id="root-menu" label="Menu">
+              <item label="Semua Aplikasi"><action name="Execute" command="fuzzel" /></item>
+              <item label="Terminal (Foot)"><action name="Execute" command="foot" /></item>
+              <item label="File Manager"><action name="Execute" command="thunar" /></item>
+              <item label="Toggle Keyboard"><action name="Execute" command="/usr/local/bin/kbd-toggle" /></item>
+              <item label="Pengaturan WiFi"><action name="Execute" command="foot -e nmtui" /></item>
+              <item label="Cek RAM &amp; CPU"><action name="Execute" command="xfce4-taskmanager" /></item>
+              <separator />
+              <item label="Reboot HP"><action name="Execute" command="sudo systemctl reboot" /></item>
+            </menu>
+          </openbox_menu>
           EOF
 
           sudo tee "$ROOTFS/home/qiiin/.config/foot/foot.ini" >/dev/null << 'EOF'
