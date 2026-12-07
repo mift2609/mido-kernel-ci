@@ -457,7 +457,8 @@ jobs:
 
           MOD_TAR=$(ls "$KDIR"/modules-*.tar.gz | head -1)
           echo "Memasang modul kernel $(basename "$MOD_TAR") ke /usr/lib/modules..."
-          sudo tar --strip-components=1 -xzf "$MOD_TAR" -C "$ROOTFS/usr" lib/modules
+          sudo mkdir -p "$ROOTFS/usr/lib"
+          sudo tar --strip-components=1 -xzf "$MOD_TAR" -C "$ROOTFS/usr/lib" lib/modules
           KREL=$(ls "$ROOTFS/usr/lib/modules" | tail -1)
           sudo chroot "$ROOTFS" depmod -a "$KREL"
 
