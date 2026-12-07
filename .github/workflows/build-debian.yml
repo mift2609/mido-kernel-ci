@@ -82,6 +82,7 @@ jobs:
           sudo cp "$GITHUB_WORKSPACE/debian/wvkbd-patch/keyboard.c" "$ROOTFS/tmp/wvkbd/"
           sudo cp "$GITHUB_WORKSPACE/debian/wvkbd-patch/keyboard.h" "$ROOTFS/tmp/wvkbd/"
           sudo cp "$GITHUB_WORKSPACE/debian/wvkbd-patch/layout.deskintl.h" "$ROOTFS/tmp/wvkbd/"
+          sudo sed -i 's/&wl_compositor_interface, 6/&wl_compositor_interface, 4/' "$ROOTFS/tmp/wvkbd/main.c"
           sudo chroot "$ROOTFS" sh -ec 'cd /tmp/wvkbd && make LAYOUT=deskintl -j$(nproc) && install -m755 wvkbd-deskintl /usr/local/bin/wvkbd-deskintl'
           sudo rm -rf "$ROOTFS/tmp/wvkbd"
 
@@ -248,7 +249,7 @@ jobs:
           if [ -n "$pid" ]; then
               kill -34 "$pid" 2>/dev/null || exit 0
           else
-              setsid -f /usr/local/bin/wvkbd-deskintl -H 260 -L 230 --auto --fn "Sans 12" </dev/null >/tmp/wvkbd.log 2>&1
+              setsid -f /usr/local/bin/wvkbd-deskintl -H 250 -L 220 --fn "Sans 12" </dev/null >/dev/null 2>&1
           fi
           EOF
           sudo chmod 755 "$ROOTFS/usr/local/bin/kbd-toggle"
@@ -271,7 +272,7 @@ jobs:
           sudo mkdir -p "$ROOTFS/etc/greetd"
           sudo tee "$ROOTFS/etc/greetd/config.toml" >/dev/null << 'EOF'
           [terminal]
-          vt = 1
+          vt = 7
 
           [default_session]
           command = "/usr/local/bin/start-mido-desktop"
@@ -291,7 +292,7 @@ jobs:
           wlr-randr --output DSI-1 --transform 90 --scale 2 &
           swaybg -c '#1a1e26' &
           waybar &
-          /usr/local/bin/wvkbd-deskintl -H 260 -L 230 --auto --fn "Sans 12" &
+          /usr/local/bin/wvkbd-deskintl -H 250 -L 220 --hidden --fn "Sans 12" &
           EOF
           sudo chmod 755 "$ROOTFS/home/qiiin/.config/labwc/autostart"
 
@@ -524,6 +525,7 @@ jobs:
 
               /bin/mido-usbgadget
               $BB mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/run /newroot/tmp
+              $BB chmod 1777 /newroot/tmp
               $BB mount --move /dev /newroot/dev
               $BB mount --move /proc /newroot/proc
               $BB mount --move /sys /newroot/sys
