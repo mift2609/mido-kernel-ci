@@ -44,7 +44,9 @@ jobs:
       - name: Fetch kernel source
         run: |
           set -e
-          curl -sSL -o k.tar.gz "https://github.com/${KERNEL_REPO}/archive/refs/tags/${KERNEL_TAG}.tar.gz"
+          curl -fL --retry 4 --retry-delay 3 \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -o k.tar.gz "https://github.com/${KERNEL_REPO}/archive/refs/tags/${KERNEL_TAG}.tar.gz"
           mkdir -p src && tar -xzf k.tar.gz -C src --strip-components=1
           rm k.tar.gz
           echo "KDIR=$PWD/src" >> "$GITHUB_ENV"
@@ -121,6 +123,10 @@ jobs:
           $S -e KALLSYMS -e PRINTK -e IKCONFIG -e IKCONFIG_PROC
           $S -e PSTORE -e PSTORE_RAM -e RAMOOPS -e PSTORE_CONSOLE -e PSTORE_PMSG
           $S --set-val RAMOOPS_MEM_SIZE 0x200000
+          # desktop & low-RAM responsiveness (MGLRU, zram lz4/zstd, .fw.xz loader)
+          $S -e LRU_GEN -e LRU_GEN_ENABLED
+          $S -e ZRAM_BACKEND_LZO -e ZRAM_BACKEND_LZ4 -e ZRAM_BACKEND_ZSTD
+          $S -e FW_LOADER_COMPRESS -e FW_LOADER_COMPRESS_XZ -e FW_LOADER_COMPRESS_ZSTD
           # NOTE: do NOT trim pmOS config — earlier trims hung the kernel before console.
           # Keep pmOS defaults intact and only ADD what OpenWrt needs.
           sed -i 's/^CONFIG_DRM_NOUVEAU=.*/# CONFIG_DRM_NOUVEAU is not set/' .config || true
@@ -131,7 +137,10 @@ jobs:
           cd "$KDIR"
           export PATH="/usr/lib/ccache:$PATH"
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          grep -E "^CONFIG_(WCN36XX|MAC80211|USB_CONFIGFS_RNDIS|NF_TABLES|OVERLAY_FS|SQUASHFS|RAMOOPS|DRM_MSM|DRM_PANEL_XIAOMI_EBBG_R63350|FRAMEBUFFER_CONSOLE|BACKLIGHT_QCOM_WLED)=" .config || true
+          grep -E "^CONFIG_(WCN36XX|MAC80211|USB_CONFIGFS_RNDIS|NF_TABLES|OVERLAY_FS|SQUASHFS|RAMOOPS|DRM_MSM|DRM_PANEL_XIAOMI_EBBG_R63350|FRAMEBUFFER_CONSOLE|BACKLIGHT_QCOM_WLED|LRU_GEN|LRU_GEN_ENABLED|ZRAM_BACKEND_LZO|ZRAM_BACKEND_LZ4|ZRAM_BACKEND_ZSTD|FW_LOADER_COMPRESS_XZ)=" .config || true
+          for sym in CONFIG_LRU_GEN_ENABLED CONFIG_ZRAM_BACKEND_LZ4 CONFIG_ZRAM_BACKEND_ZSTD CONFIG_FW_LOADER_COMPRESS_XZ; do
+            grep -q "^${sym}=y" .config || { echo "GAGAL: ${sym} tidak aktif!"; exit 1; }
+          done
 
       - name: Build kernel + dtbs + modules
         run: |
